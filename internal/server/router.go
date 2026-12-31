@@ -79,9 +79,15 @@ func (r *Router) ServeConn(
 		return
 	}
 
-	if r.peers != nil && !r.peers.IsActive(peer.PeerID, peer.Epoch) {
-		r.denyRevoked(peer, targetName, req, sessionID, start, conn)
-		return
+	if r.peers != nil {
+		switch r.peers.CheckAccess(peer.PeerID, peer.Epoch) {
+		case store.AccessLocked:
+			r.denyLocked(peer, targetName, req, sessionID, start, conn)
+			return
+		case store.AccessRevoked:
+			r.denyRevoked(peer, targetName, req, sessionID, start, conn)
+			return
+		}
 	}
 
 	if req.Method == protocol.MethodStatus {
@@ -124,13 +130,36 @@ func (r *Router) ServeConn(
 	)
 }
 
+func (r *Router) denyLocked(peer store.Peer, targetName string, req protocol.Request, sessionID string, start time.Time, conn *noise.Conn) {
+	det := &protocol.ErrorDetail{
+		Code:           protocol.ErrPermissionDenied,
+		Target:         targetName,
+		ExecutionState: protocol.StateNotStarted,
+		RequestID:      req.RequestID,
+		Message:        fmt.Sprintf("temporary access is locked for peer %q (%s)", peer.Name, peer.PeerID),
+		Next:           fmt.Sprintf("on the target host, run: lanx peers allow %s --for 30m", peer.PeerID),
+	}
+	writeBoundedDeny(conn, det)
+	r.logger.Warn("rpc", "session", sessionID, "peer", peer.PeerID, "method", req.Method, "status", "deny", "error", det.Code, "reason", "temporary_locked", "duration_ms", time.Since(start).Milliseconds())
+}
+
 func (r *Router) denyRevoked(peer store.Peer, targetName string, req protocol.Request, sessionID string, start time.Time, conn *noise.Conn) {
 	det := &protocol.ErrorDetail{
 		Code:           protocol.ErrPermissionDenied,
 		Target:         targetName,
 		ExecutionState: protocol.StateNotStarted,
+		RequestID:      req.RequestID,
 		Message:        "peer authorization revoked or superseded",
 	}
-	_ = protocol.WriteJSONLine(conn, protocol.BasicResponse{OK: false, Error: det})
+	writeBoundedDeny(conn, det)
 	r.logger.Warn("rpc", "session", sessionID, "peer", peer.PeerID, "method", req.Method, "status", "deny", "error", det.Code, "duration_ms", time.Since(start).Milliseconds())
+}
+
+func writeBoundedDeny(conn *noise.Conn, det *protocol.ErrorDetail) {
+	if err := protocol.WriteJSONLine(conn, protocol.BasicResponse{OK: false, Error: det}); err != nil && det.RequestID != "" {
+		// Fallback without echoing an oversized request_id so clients still receive PERMISSION_DENIED.
+		fallback := *det
+		fallback.RequestID = ""
+		_ = protocol.WriteJSONLine(conn, protocol.BasicResponse{OK: false, Error: &fallback})
+	}
 }

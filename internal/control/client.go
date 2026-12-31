@@ -49,16 +49,47 @@ func (c *Client) Status() (Status, error) {
 	return st, err
 }
 
-func (c *Client) ListPeers() ([]store.Peer, error) {
-	var peers []store.Peer
-	err := c.getJSON("/peers", &peers)
-	return peers, err
+func (c *Client) ListPeers() ([]store.PeerView, error) {
+	var peers []store.PeerView
+	if err := c.getJSON("/peers", &peers); err != nil {
+		return nil, err
+	}
+	// Older daemons return []store.Peer without access_mode or access_state (all paired peers are permanent).
+	// Normalize legacy entries explicitly so newer CLIs never misreport them as temporary(locked).
+	for i := range peers {
+		if peers[i].AccessMode == "" && peers[i].AccessState == "" {
+			peers[i].AccessMode = store.AccessAlways
+			peers[i].AccessState = store.AccessStateAlways
+		}
+	}
+	return peers, nil
 }
 
 func (c *Client) RevokePeer(peer string) (store.Peer, error) {
 	var removed store.Peer
 	err := c.postJSON("/peers/revoke", RevokePeerRequest{Peer: peer}, &removed)
 	return removed, err
+}
+
+func (c *Client) SetPeerMode(peer string, mode store.AccessMode) (store.PeerView, error) {
+	var updated store.PeerView
+	err := c.postJSON("/peers/mode", SetPeerModeRequest{Peer: peer, Mode: mode}, &updated)
+	return updated, err
+}
+
+func (c *Client) AllowPeer(peer string, duration time.Duration) (store.PeerView, error) {
+	var granted store.PeerView
+	err := c.postJSON("/peers/allow", AllowPeerRequest{
+		Peer:       peer,
+		DurationMS: duration.Milliseconds(),
+	}, &granted)
+	return granted, err
+}
+
+func (c *Client) LockPeer(peer string) (store.PeerView, error) {
+	var locked store.PeerView
+	err := c.postJSON("/peers/lock", LockPeerRequest{Peer: peer}, &locked)
+	return locked, err
 }
 
 func (c *Client) ListForwards() ([]ForwardStatus, error) {
@@ -85,7 +116,11 @@ func (c *Client) OpenPair(ctx context.Context, req OpenPairRequest) (*http.Respo
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://lanx/pair/open", bytes.NewReader(body))
+	endpoint := "http://lanx/pair/open"
+	if req.Temporary {
+		endpoint = "http://lanx/pair/open-temporary"
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +131,14 @@ func (c *Client) OpenPair(ctx context.Context, req OpenPairRequest) (*http.Respo
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
+		if req.Temporary && resp.StatusCode == http.StatusNotFound {
+			return nil, &protocol.ErrorDetail{
+				Code:           protocol.ErrPermissionDenied,
+				ExecutionState: protocol.StateNotStarted,
+				Message:        "running lanx daemon does not support --temporary pairing",
+				Next:           "upgrade and restart the local lanx daemon ('lanx service install' or restart 'lanx daemon') before pairing with '--temporary'.",
+			}
+		}
 		return nil, decodeControlError(resp)
 	}
 	return resp, nil

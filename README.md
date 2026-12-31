@@ -87,6 +87,8 @@ On the target machine:
 
 ```sh
 lanx pair invite
+# Or lock this peer by default and require explicit time-limited grants:
+lanx pair invite --temporary
 ```
 
 On the controller machine (prefer `--stdin` to keep invite tokens out of shell history):
@@ -96,6 +98,27 @@ printf '%s\n' '<invite-token>' | lanx pair join --stdin --slug workstation
 ```
 
 Verify that the 8-character SAS code (`XXXX-XXXX`) matches on both screens and approve (`y`) on the target machine.
+
+### Temporary access (optional, per peer)
+
+For personal laptops or sensitive hosts that should stay locked unless explicitly opened for a short window:
+
+```sh
+# Switch an existing peer to temporary mode (immediately locks & drops active sessions)
+lanx peers mode <peer> temporary
+
+# Open a time-limited window on the target host (default 30m; repeat to extend without dropping sessions)
+lanx peers allow <peer> --for 30m
+
+# Inspect peer modes and remaining grant time
+lanx peers list
+lanx daemon status
+
+# Close early (immediately disconnects active sessions and stops managed jobs)
+lanx peers lock <peer>
+```
+
+Temporary grants live only in daemon memory (restarting the daemon resets them to locked) and enforce wall-clock deadlines even across host sleep.
 
 ### 3. Run commands, jobs, shells, transfers, and port forwards
 

@@ -24,11 +24,19 @@ type pairingSlot struct {
 	id          string
 	pairCode    string
 	autoApprove bool
+	temporary   bool
 	expiresAt   time.Time
 	consumed    bool
 	events      chan control.PairEvent
 	decisionCh  chan bool
 	done        chan struct{}
+}
+
+func (s *pairingSlot) accessMode() store.AccessMode {
+	if s.temporary {
+		return store.AccessTemporary
+	}
+	return store.AccessAlways
 }
 
 func (s *pairingSlot) emit(ev control.PairEvent) {
@@ -65,6 +73,7 @@ func (d *Daemon) ServePairOpen(ctx context.Context, req control.OpenPairRequest,
 		id:          randomHex(8),
 		pairCode:    pairCode,
 		autoApprove: req.AutoApprove,
+		temporary:   req.Temporary,
 		expiresAt:   time.Now().Add(ttl),
 		events:      make(chan control.PairEvent, 8),
 		decisionCh:  make(chan bool, 1),
@@ -90,6 +99,7 @@ func (d *Daemon) ServePairOpen(ctx context.Context, req control.OpenPairRequest,
 		PairID:      slot.id,
 		InviteToken: invToken,
 		TTL:         ttl.String(),
+		AccessMode:  slot.accessMode(),
 	})
 
 	timer := time.NewTimer(ttl)
@@ -241,12 +251,31 @@ func (d *Daemon) handlePairingConn(ctx context.Context, conn *noise.Conn) {
 		return
 	}
 
+	reqMode := store.AccessMode("")
+	if slot.temporary {
+		reqMode = store.AccessTemporary
+	}
+
+	if !d.enterAuthOp() {
+		slot.emit(control.PairEvent{Event: "error", Message: "daemon is shutting down"})
+		_ = protocol.WriteJSONLine(conn, protocol.PairAccept{
+			OK:    false,
+			Error: &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "daemon is shutting down"},
+		})
+		return
+	}
+	defer d.authWG.Done()
+
+	opMu := d.peerOpLock(peerID)
+	opMu.Lock()
 	savedPeer, replaced, err := d.peers.AddOrUpdate(store.Peer{
-		PeerID:    peerID,
-		Name:      peerName,
-		X25519Pub: remotePub,
+		PeerID:     peerID,
+		Name:       peerName,
+		X25519Pub:  remotePub,
+		AccessMode: reqMode,
 	})
 	if err != nil {
+		opMu.Unlock()
 		slot.emit(control.PairEvent{Event: "error", Message: err.Error()})
 		_ = protocol.WriteJSONLine(conn, protocol.PairAccept{
 			OK:    false,
@@ -255,30 +284,36 @@ func (d *Daemon) handlePairingConn(ctx context.Context, conn *noise.Conn) {
 		return
 	}
 	if replaced {
-		// Unify authorization lifecycle: re-pairing supersedes prior epoch sessions.
+		// Unify authorization lifecycle: re-pairing supersedes prior epoch sessions and clears any active temp grant.
+		d.stopGrantTimer(savedPeer.PeerID)
 		d.cancelPeerSessions(savedPeer.PeerID)
 	}
-	d.logger.Info("paired peer", "peer_id", savedPeer.PeerID, "name", savedPeer.Name, "epoch", savedPeer.Epoch)
+	opMu.Unlock()
+
+	d.logger.Info("paired peer", "peer_id", savedPeer.PeerID, "name", savedPeer.Name, "epoch", savedPeer.Epoch, "mode", savedPeer.AccessMode)
 
 	if err := protocol.WriteJSONLine(conn, protocol.PairAccept{
 		OK:   true,
 		Host: d.hostInfo(),
 	}); err != nil {
 		if !replaced {
-			if _, rerr := d.peers.Revoke(savedPeer.PeerID); rerr == nil {
+			opMu.Lock()
+			if _, rerr := d.peers.RevokeByID(savedPeer.PeerID); rerr == nil {
 				d.logger.Warn("rolled back peer after failed PairAccept delivery", "peer_id", savedPeer.PeerID, "err", err)
 			}
+			opMu.Unlock()
 		}
 		slot.emit(control.PairEvent{Event: "error", Message: fmt.Sprintf("deliver pairing acceptance: %v", err)})
 		return
 	}
 
 	slot.emit(control.PairEvent{
-		Event:    "paired",
-		PeerID:   savedPeer.PeerID,
-		PeerName: savedPeer.Name,
-		PeerFP:   identity.ShortFingerprint(savedPeer.X25519Pub),
-		SAS:      sas,
+		Event:      "paired",
+		PeerID:     savedPeer.PeerID,
+		PeerName:   savedPeer.Name,
+		PeerFP:     identity.ShortFingerprint(savedPeer.X25519Pub),
+		SAS:        sas,
+		AccessMode: savedPeer.AccessMode,
 	})
 }
 

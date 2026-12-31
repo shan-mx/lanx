@@ -509,17 +509,45 @@ func (h *Handler) handleJobsLogs(_ context.Context, rctx server.RequestContext, 
 	return "ok", ""
 }
 
-func (h *Handler) handleJobsKill(_ context.Context, rctx server.RequestContext, req protocol.Request, _ *bufio.Reader, conn *noise.Conn) (string, string) {
+func (h *Handler) handleJobsKill(ctx context.Context, rctx server.RequestContext, req protocol.Request, _ *bufio.Reader, conn *noise.Conn) (string, string) {
 	var p protocol.JobIDParams
 	if err := json.Unmarshal(req.Params, &p); err != nil || strings.TrimSpace(p.ID) == "" {
 		writeExecErr(conn, rctx.TargetName, protocol.ErrInvalidArgs, protocol.StateNotStarted, req.RequestID, "", "job id or request_id is required")
 		return "error", string(protocol.ErrInvalidArgs)
 	}
-	rec, ok := h.pt.KillForPeer(rctx.Peer.PeerID, strings.TrimSpace(p.ID))
-	if !ok {
+	jobQuery := strings.TrimSpace(p.ID)
+	var (
+		target KillTarget
+		found  bool
+	)
+	if h.peers != nil {
+		active, err := h.peers.RunIfActive(rctx.Peer.PeerID, rctx.CapturedEpoch, func() error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			target, found = h.pt.ResolveKillTarget(rctx.Peer.PeerID, jobQuery)
+			return nil
+		})
+		if err != nil {
+			writeExecErr(conn, rctx.TargetName, protocol.ErrCancelled, protocol.StateNotStarted, req.RequestID, "", "request cancelled")
+			return "error", string(protocol.ErrCancelled)
+		}
+		if !active {
+			writeExecErr(conn, rctx.TargetName, protocol.ErrPermissionDenied, protocol.StateNotStarted, req.RequestID, "", "peer authorization is no longer active")
+			return "deny", string(protocol.ErrPermissionDenied)
+		}
+	} else {
+		if ctx.Err() != nil {
+			writeExecErr(conn, rctx.TargetName, protocol.ErrCancelled, protocol.StateNotStarted, req.RequestID, "", "request cancelled")
+			return "error", string(protocol.ErrCancelled)
+		}
+		target, found = h.pt.ResolveKillTarget(rctx.Peer.PeerID, jobQuery)
+	}
+	if !found {
 		writeExecErr(conn, rctx.TargetName, protocol.ErrNotFound, protocol.StateNotStarted, req.RequestID, "", fmt.Sprintf("job %q not found", p.ID))
 		return "error", string(protocol.ErrNotFound)
 	}
+	rec := h.pt.ExecuteKill(target)
 	s := rec.Summary()
 	_ = protocol.WriteJSONLine(conn, protocol.JobStatusResponse{OK: true, Job: &s})
 	return "ok", ""

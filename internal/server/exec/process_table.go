@@ -344,38 +344,61 @@ func (pt *ProcessTable) GetForPeer(peerID, idOrReqID string) (JobRecord, string,
 	return cloneRecord(e.record), e.logPath, true
 }
 
-func (pt *ProcessTable) KillForPeer(peerID, idOrReqID string) (JobRecord, bool) {
+// KillTarget captures the cancellation handles for a specific job without waiting for exit.
+type KillTarget struct {
+	jobID    string
+	proc     *managedProc
+	cancelFn func(reason string)
+	doneCh   chan struct{}
+	rec      JobRecord
+}
+
+// ResolveKillTarget looks up a peer-owned job without blocking on process termination.
+func (pt *ProcessTable) ResolveKillTarget(peerID, idOrReqID string) (KillTarget, bool) {
 	pt.mu.Lock()
+	defer pt.mu.Unlock()
 	e, ok := pt.getLocked(peerID, idOrReqID)
 	if !ok {
-		pt.mu.Unlock()
-		return JobRecord{}, false
+		return KillTarget{}, false
 	}
-	jobID := e.record.JobID
-	proc := e.proc
-	cancelFn := e.cancel
-	doneCh := e.done
-	rec := cloneRecord(e.record)
-	pt.mu.Unlock()
+	return KillTarget{
+		jobID:    e.record.JobID,
+		proc:     e.proc,
+		cancelFn: e.cancel,
+		doneCh:   e.done,
+		rec:      cloneRecord(e.record),
+	}, true
+}
 
-	if rec.Status != "running" {
-		return rec, true
+// ExecuteKill terminates a previously resolved target job and waits for completion.
+func (pt *ProcessTable) ExecuteKill(t KillTarget) JobRecord {
+	if t.rec.Status != "running" {
+		return t.rec
 	}
-	if cancelFn != nil {
-		cancelFn("killed")
-	} else if proc != nil {
-		proc.Terminate()
+	if t.cancelFn != nil {
+		t.cancelFn("killed")
+	} else if t.proc != nil {
+		t.proc.Terminate()
 	}
-	if doneCh != nil {
-		<-doneCh
+	if t.doneCh != nil {
+		<-t.doneCh
 	}
 
 	pt.mu.Lock()
-	if cur, ok := pt.jobs[jobID]; ok {
+	rec := t.rec
+	if cur, ok := pt.jobs[t.jobID]; ok {
 		rec = cloneRecord(cur.record)
 	}
 	pt.mu.Unlock()
-	return rec, true
+	return rec
+}
+
+func (pt *ProcessTable) KillForPeer(peerID, idOrReqID string) (JobRecord, bool) {
+	t, ok := pt.ResolveKillTarget(peerID, idOrReqID)
+	if !ok {
+		return JobRecord{}, false
+	}
+	return pt.ExecuteKill(t), true
 }
 
 func (pt *ProcessTable) RegisterPTY(id, ownerPeerID string, proc *managedProc, closeFn func()) {

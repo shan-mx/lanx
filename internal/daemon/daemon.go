@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -29,15 +30,21 @@ import (
 	"github.com/shan-mx/lanx/internal/transport"
 )
 
-const maxConcurrentSessions = 64
+const (
+	maxConcurrentSessions     = 64
+	defaultGrantSweepInterval = 5 * time.Second
+	maxAllowDurationMS        = math.MaxInt64 / int64(time.Millisecond)
+)
 
 // Config configures the foreground lanx daemon.
 type Config struct {
-	Home       string
-	ListenAddr string // "" -> default :54117, "none" -> control + forwards only (no LAN listener)
-	Name       string
-	EnableMDNS bool
-	Logger     *slog.Logger
+	Home               string
+	ListenAddr         string // "" -> default :54117, "none" -> control + forwards only (no LAN listener)
+	Name               string
+	EnableMDNS         bool
+	Logger             *slog.Logger
+	NowFunc            func() time.Time
+	GrantSweepInterval time.Duration
 }
 
 type activeSession struct {
@@ -57,16 +64,29 @@ type Daemon struct {
 	execCap    *serverexec.Handler
 	forwardMgr *forward.Manager
 
-	mu            sync.Mutex
-	closing       bool
-	ln            net.Listener
-	mdnsServer    *zeroconf.Server
-	mdnsActive    bool
-	mdnsErr       string
-	rawConns      map[net.Conn]struct{}
-	sessions      map[string]map[string]activeSession // peerID -> sessionID -> activeSession
-	totalSessions int
-	pairSlot      *pairingSlot
+	// Serializes per-peer authorization transitions (Allow, Lock, Expire, SetMode, Revoke, Re-pair).
+	// Lock order: peerOpLock -> (peers.mu | d.mu). Never hold peers.mu or d.mu while waiting on teardown.
+	// Entries are intentionally retained for the daemon's lifetime (never deleted on revoke) so concurrent
+	// waiters on an existing peer mutex cannot diverge from a newly created mutex for the same PeerID.
+	authMu      sync.Mutex
+	peerOpLocks map[string]*sync.Mutex
+
+	mu             sync.Mutex
+	closing        bool
+	ln             net.Listener
+	mdnsServer     *zeroconf.Server
+	mdnsActive     bool
+	mdnsErr        string
+	rawConns       map[net.Conn]struct{}
+	sessions       map[string]map[string]activeSession // peerID -> sessionID -> activeSession
+	totalSessions  int
+	pairSlot       *pairingSlot
+	grantTimers    map[string]*time.Timer // peerID -> active expiry timer
+	grantSweepWake chan struct{}
+	authWG         sync.WaitGroup
+
+	// Optional test hook invoked immediately before cancelPeerSessions inside peerOpLock.
+	beforeCancelPeer func(peerID string)
 }
 
 // New validates configuration and loads/creates the local device identity without
@@ -96,11 +116,14 @@ func New(cfg Config) (*Daemon, error) {
 		return nil, err
 	}
 	return &Daemon{
-		cfg:      cfg,
-		id:       id,
-		logger:   logger,
-		rawConns: make(map[net.Conn]struct{}),
-		sessions: make(map[string]map[string]activeSession),
+		cfg:            cfg,
+		id:             id,
+		logger:         logger,
+		peerOpLocks:    make(map[string]*sync.Mutex),
+		rawConns:       make(map[net.Conn]struct{}),
+		sessions:       make(map[string]map[string]activeSession),
+		grantTimers:    make(map[string]*time.Timer),
+		grantSweepWake: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -132,6 +155,9 @@ func (d *Daemon) Run(parentCtx context.Context, onReady func(addrs []string)) er
 	peers, err := store.OpenPeerStore(d.cfg.Home)
 	if err != nil {
 		return err
+	}
+	if d.cfg.NowFunc != nil {
+		peers.SetNowFunc(d.cfg.NowFunc)
 	}
 	fwdMgr, err := forward.NewManager(d.cfg.Home, d.id)
 	if err != nil {
@@ -224,6 +250,12 @@ func (d *Daemon) Run(parentCtx context.Context, onReady func(addrs []string)) er
 
 	fwdMgr.Start(ctx)
 
+	sweeperDone := make(chan struct{})
+	go func() {
+		defer close(sweeperDone)
+		d.runGrantSweeper(ctx)
+	}()
+
 	if onReady != nil {
 		onReady(addrs)
 	}
@@ -263,12 +295,14 @@ func (d *Daemon) Run(parentCtx context.Context, onReady func(addrs []string)) er
 	}
 
 	// Deterministic shutdown order before releasing .daemon.lock:
-	// 1. Drain control-plane HTTP mutations; 2. Wait for LAN handlers; 3. Stop forwards & jobs.
+	// 1. Drain control-plane HTTP mutations; 2. Wait for sweep/timer/LAN handlers; 3. Stop forwards & jobs.
 	d.markClosingAndCloseAll()
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	_ = ctrlSrv.Shutdown(shutCtx)
 	shutCancel()
 	<-ctrlDone
+	<-sweeperDone
+	d.authWG.Wait()
 
 	wg.Wait()
 	fwdMgr.Close()
@@ -309,9 +343,6 @@ func (d *Daemon) handleConn(ctx context.Context, raw net.Conn) {
 		d.registerSession(peer.PeerID, sessID, activeSession{cancel: cancelSess, conn: conn})
 		defer d.unregisterSession(peer.PeerID, sessID)
 
-		if !d.peers.IsActive(peer.PeerID, peer.Epoch) {
-			return
-		}
 		d.router.ServeConn(sessCtx, sessID, peer, d.cfg.Name, conn, d.hostInfo)
 	}
 }
@@ -336,6 +367,26 @@ func (d *Daemon) Status() control.Status {
 	mdnsActive := d.mdnsActive
 	mdnsErr := d.mdnsErr
 	d.mu.Unlock()
+
+	var grants []control.TempGrantSummary
+	if d.peers != nil {
+		active := d.peers.ActiveGrants()
+		if len(active) > 0 {
+			grants = make([]control.TempGrantSummary, 0, len(active))
+			for _, g := range active {
+				if g.GrantExpiresAt == nil {
+					continue
+				}
+				grants = append(grants, control.TempGrantSummary{
+					PeerID:           g.PeerID,
+					Name:             g.Name,
+					ExpiresAt:        *g.GrantExpiresAt,
+					RemainingSeconds: g.GrantRemainingSeconds,
+				})
+			}
+		}
+	}
+
 	return control.Status{
 		Running:       true,
 		DeviceID:      d.id.DeviceID,
@@ -346,21 +397,178 @@ func (d *Daemon) Status() control.Status {
 		MDNSActive:    mdnsActive,
 		MDNSError:     mdnsErr,
 		PairingActive: pairing,
+		TempGrants:    grants,
 	}
 }
 
-func (d *Daemon) ListPeers() []store.Peer {
-	return d.peers.List()
+func (d *Daemon) ListPeers() []store.PeerView {
+	return d.peers.ListViews()
 }
 
 func (d *Daemon) RevokePeer(peer string) (store.Peer, error) {
-	removed, err := d.peers.Revoke(peer)
+	if !d.enterAuthOp() {
+		return store.Peer{}, &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "daemon is shutting down"}
+	}
+	defer d.authWG.Done()
+
+	resolved, err := d.peers.Resolve(peer)
 	if err != nil {
 		return store.Peer{}, err
 	}
+	opMu := d.peerOpLock(resolved.PeerID)
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	removed, err := d.peers.RevokeByID(resolved.PeerID)
+	if err != nil {
+		return store.Peer{}, err
+	}
+	d.stopGrantTimer(removed.PeerID)
 	d.cancelPeerSessions(removed.PeerID)
 	d.logger.Info("revoked peer", "peer_id", removed.PeerID, "name", removed.Name)
 	return removed, nil
+}
+
+func (d *Daemon) SetPeerMode(ctx context.Context, peer string, mode store.AccessMode) (store.PeerView, error) {
+	if _, err := store.ParseAccessMode(string(mode)); err != nil {
+		return store.PeerView{}, err
+	}
+	if mode == store.AccessAlways && ctx.Err() != nil {
+		return store.PeerView{}, &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "request cancelled before applying mode change"}
+	}
+	if !d.enterAuthOp() {
+		return store.PeerView{}, &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "daemon is shutting down"}
+	}
+	defer d.authWG.Done()
+
+	resolved, err := d.peers.Resolve(peer)
+	if err != nil {
+		return store.PeerView{}, err
+	}
+	opMu := d.peerOpLock(resolved.PeerID)
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	if mode == store.AccessAlways && ctx.Err() != nil {
+		return store.PeerView{}, &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "request cancelled before applying mode change"}
+	}
+
+	view, needsDisconnect, err := d.peers.SetModeByID(resolved.PeerID, mode)
+	if err != nil {
+		return store.PeerView{}, err
+	}
+	if mode == store.AccessAlways {
+		d.stopGrantTimer(view.PeerID)
+	}
+	if needsDisconnect {
+		d.stopGrantTimer(view.PeerID)
+		d.cancelPeerSessions(view.PeerID)
+	}
+	d.logger.Info("updated peer access mode", "peer_id", view.PeerID, "name", view.Name, "mode", view.AccessMode)
+	return view, nil
+}
+
+func (d *Daemon) AllowPeer(ctx context.Context, peer string, durationMS int64) (store.PeerView, error) {
+	if durationMS < 1000 {
+		return store.PeerView{}, &protocol.ErrorDetail{
+			Code:    protocol.ErrInvalidArgs,
+			Message: "--for must be at least 1s",
+		}
+	}
+	if durationMS > maxAllowDurationMS {
+		return store.PeerView{}, &protocol.ErrorDetail{
+			Code:    protocol.ErrInvalidArgs,
+			Message: "--for duration is too large",
+		}
+	}
+	if ctx.Err() != nil {
+		return store.PeerView{}, &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "request cancelled before granting temporary access"}
+	}
+	if !d.enterAuthOp() {
+		return store.PeerView{}, &protocol.ErrorDetail{
+			Code:    protocol.ErrCancelled,
+			Message: "daemon is shutting down",
+		}
+	}
+	defer d.authWG.Done()
+
+	duration := time.Duration(durationMS) * time.Millisecond
+
+	resolved, err := d.peers.Resolve(peer)
+	if err != nil {
+		return store.PeerView{}, err
+	}
+	opMu := d.peerOpLock(resolved.PeerID)
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	if d.isClosing() {
+		return store.PeerView{}, &protocol.ErrorDetail{
+			Code:    protocol.ErrCancelled,
+			Message: "daemon is shutting down",
+		}
+	}
+	if ctx.Err() != nil {
+		return store.PeerView{}, &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "request cancelled before granting temporary access"}
+	}
+
+	view, gen, delay, needsCleanup, err := d.peers.AllowOrNeedsCleanup(resolved.PeerID, duration)
+	if err != nil {
+		return store.PeerView{}, err
+	}
+	if needsCleanup {
+		// Prior grant already elapsed: complete session/job teardown before opening the new window.
+		d.stopGrantTimer(resolved.PeerID)
+		d.cancelPeerSessions(resolved.PeerID)
+		if d.isClosing() {
+			return store.PeerView{}, &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "daemon is shutting down"}
+		}
+		if ctx.Err() != nil {
+			return store.PeerView{}, &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "request cancelled after cleaning up expired grant"}
+		}
+		view, gen, delay, needsCleanup, err = d.peers.AllowOrNeedsCleanup(resolved.PeerID, duration)
+		if err != nil {
+			return store.PeerView{}, err
+		}
+		if needsCleanup {
+			return store.PeerView{}, &protocol.ErrorDetail{Code: protocol.ErrInternal, Message: "unexpected residual expired grant after cleanup"}
+		}
+	}
+
+	if !d.armGrantTimer(view.PeerID, gen, delay) {
+		_, _, _ = d.peers.Lock(view.PeerID)
+		return store.PeerView{}, &protocol.ErrorDetail{
+			Code:    protocol.ErrCancelled,
+			Message: "daemon is shutting down",
+		}
+	}
+	d.wakeGrantSweeper()
+	d.logger.Info("granted temporary access", "peer_id", view.PeerID, "name", view.Name, "duration", duration.String(), "gen", gen)
+	return view, nil
+}
+
+func (d *Daemon) LockPeer(peer string) (store.PeerView, error) {
+	if !d.enterAuthOp() {
+		return store.PeerView{}, &protocol.ErrorDetail{Code: protocol.ErrCancelled, Message: "daemon is shutting down"}
+	}
+	defer d.authWG.Done()
+
+	resolved, err := d.peers.Resolve(peer)
+	if err != nil {
+		return store.PeerView{}, err
+	}
+	opMu := d.peerOpLock(resolved.PeerID)
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	view, _, err := d.peers.Lock(resolved.PeerID)
+	if err != nil {
+		return store.PeerView{}, err
+	}
+	d.stopGrantTimer(view.PeerID)
+	d.cancelPeerSessions(view.PeerID)
+	d.logger.Info("locked temporary access", "peer_id", view.PeerID, "name", view.Name)
+	return view, nil
 }
 
 func (d *Daemon) ListForwards() []control.ForwardStatus {
@@ -394,7 +602,139 @@ func (d *Daemon) RemoveForward(target string) (store.ForwardRule, error) {
 	return d.forwardMgr.Remove(target)
 }
 
+func (d *Daemon) peerOpLock(peerID string) *sync.Mutex {
+	d.authMu.Lock()
+	defer d.authMu.Unlock()
+	mu, ok := d.peerOpLocks[peerID]
+	if !ok {
+		mu = &sync.Mutex{}
+		d.peerOpLocks[peerID] = mu
+	}
+	return mu
+}
+
+func (d *Daemon) isClosing() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.closing
+}
+
+func (d *Daemon) armGrantTimer(peerID string, gen uint64, delay time.Duration) bool {
+	if delay < 0 {
+		delay = 0
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closing {
+		return false
+	}
+	if prev, ok := d.grantTimers[peerID]; ok {
+		prev.Stop()
+	}
+	d.grantTimers[peerID] = time.AfterFunc(delay, func() {
+		d.onGrantTimer(peerID, gen)
+	})
+	return true
+}
+
+func (d *Daemon) stopGrantTimer(peerID string) {
+	d.mu.Lock()
+	t, ok := d.grantTimers[peerID]
+	if ok {
+		delete(d.grantTimers, peerID)
+	}
+	d.mu.Unlock()
+	if ok {
+		t.Stop()
+	}
+}
+
+func (d *Daemon) enterAuthOp() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closing {
+		return false
+	}
+	d.authWG.Add(1)
+	return true
+}
+
+func (d *Daemon) onGrantTimer(peerID string, gen uint64) {
+	if !d.enterAuthOp() {
+		return
+	}
+	defer d.authWG.Done()
+
+	d.expireGrant(peerID, gen)
+}
+
+func (d *Daemon) expireGrant(peerID string, gen uint64) {
+	if d.isClosing() {
+		return
+	}
+	opMu := d.peerOpLock(peerID)
+	opMu.Lock()
+	defer opMu.Unlock()
+
+	if d.isClosing() {
+		return
+	}
+	expired, remaining := d.peers.ExpireGrantIfGen(peerID, gen)
+	if !expired {
+		if remaining > 0 {
+			_ = d.armGrantTimer(peerID, gen, remaining)
+		}
+		return
+	}
+	d.stopGrantTimer(peerID)
+	d.cancelPeerSessions(peerID)
+	d.logger.Info("temporary access expired", "peer_id", peerID, "gen", gen)
+}
+
+func (d *Daemon) wakeGrantSweeper() {
+	select {
+	case d.grantSweepWake <- struct{}{}:
+	default:
+	}
+}
+
+// runGrantSweeper periodically checks wall-clock deadlines only while temporary grants exist,
+// ensuring sessions and jobs are still reaped promptly after host sleep/suspend pauses monotonic timers.
+// Once awake, a steady ticker drives sweeps so frequent renewals on other peers cannot starve expiry.
+func (d *Daemon) runGrantSweeper(ctx context.Context) {
+	interval := d.cfg.GrantSweepInterval
+	if interval <= 0 {
+		interval = defaultGrantSweepInterval
+	}
+	for {
+		if d.peers == nil || !d.peers.HasGrants() {
+			select {
+			case <-d.grantSweepWake:
+				continue
+			case <-ctx.Done():
+				return
+			}
+		}
+		ticker := time.NewTicker(interval)
+		for d.peers.HasGrants() {
+			select {
+			case <-ctx.Done():
+				ticker.Stop()
+				return
+			case <-ticker.C:
+				for _, eg := range d.peers.ExpiredGrants() {
+					d.expireGrant(eg.PeerID, eg.Gen)
+				}
+			}
+		}
+		ticker.Stop()
+	}
+}
+
 func (d *Daemon) cancelPeerSessions(peerID string) {
+	if d.beforeCancelPeer != nil {
+		d.beforeCancelPeer(peerID)
+	}
 	d.mu.Lock()
 	sessMap := d.sessions[peerID]
 	delete(d.sessions, peerID)
@@ -464,7 +804,16 @@ func (d *Daemon) markClosingAndCloseAll() {
 		default:
 		}
 	}
+	timers := make([]*time.Timer, 0, len(d.grantTimers))
+	for _, t := range d.grantTimers {
+		timers = append(timers, t)
+	}
+	clear(d.grantTimers)
 	d.mu.Unlock()
+
+	for _, t := range timers {
+		t.Stop()
+	}
 
 	for _, m := range allSess {
 		for _, s := range m {

@@ -30,17 +30,19 @@ func newPairCmd(a *app) *cobra.Command {
 	var (
 		ttl         time.Duration
 		autoApprove bool
+		temporary   bool
 	)
 	inviteCmd := &cobra.Command{
 		Use:   "invite",
 		Short: "Open a single-use pairing window on this target host and print an invite token",
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return runPairInvite(a, ttl, autoApprove)
+			return runPairInvite(a, ttl, autoApprove, temporary)
 		},
 	}
 	inviteCmd.Flags().DurationVar(&ttl, "ttl", 5*time.Minute, "pairing window lifetime")
 	inviteCmd.Flags().BoolVar(&autoApprove, "auto-approve", false, "accept the matching invite holder without interactive SAS confirmation")
+	inviteCmd.Flags().BoolVar(&temporary, "temporary", false, "require explicit temporary access grants after pairing (locked by default)")
 
 	// Controller side: lanx pair join
 	var (
@@ -79,7 +81,7 @@ func newPairCmd(a *app) *cobra.Command {
 	return cmd
 }
 
-func runPairInvite(a *app, ttl time.Duration, autoApprove bool) error {
+func runPairInvite(a *app, ttl time.Duration, autoApprove, temporary bool) error {
 	if ttl < time.Second {
 		return a.emitError("pair", &protocol.ErrorDetail{Code: protocol.ErrInvalidArgs, Message: "--ttl must be at least 1s"})
 	}
@@ -108,12 +110,17 @@ func runPairInvite(a *app, ttl time.Duration, autoApprove bool) error {
 	}
 
 	if !a.jsonOut {
-		_, _ = fmt.Fprintf(a.stderr, "[WARNING] Pairing grants trusted command, file, and loopback-forward access as OS user '%s'.\n", currentOSUser())
+		if temporary {
+			_, _ = fmt.Fprintf(a.stderr, "[WARNING] Pairing in temporary-access mode (locked by default). When granted, access runs as OS user '%s'.\n", currentOSUser())
+		} else {
+			_, _ = fmt.Fprintf(a.stderr, "[WARNING] Pairing grants trusted command, file, and loopback-forward access as OS user '%s'.\n", currentOSUser())
+		}
 	}
 
 	resp, err := ctrl.OpenPair(context.Background(), control.OpenPairRequest{
 		TTLSeconds:  int(ttl.Seconds()),
 		AutoApprove: autoApprove,
+		Temporary:   temporary,
 	})
 	if err != nil {
 		return a.emitError("pair", err)
@@ -129,6 +136,14 @@ func runPairInvite(a *app, ttl time.Duration, autoApprove bool) error {
 		}
 		switch ev.Event {
 		case "invite":
+			if temporary && ev.AccessMode != store.AccessTemporary {
+				return a.emitError("pair", &protocol.ErrorDetail{
+					Code:           protocol.ErrPermissionDenied,
+					ExecutionState: protocol.StateNotStarted,
+					Message:        "daemon did not confirm temporary-access pairing mode",
+					Next:           "upgrade and restart the local lanx daemon before pairing with '--temporary'.",
+				})
+			}
 			if a.jsonOut {
 				_ = json.NewEncoder(a.stdout).Encode(ev)
 			} else {
@@ -145,11 +160,24 @@ func runPairInvite(a *app, ttl time.Duration, autoApprove bool) error {
 				return a.emitError("pair", derr)
 			}
 		case "paired":
+			if temporary && ev.AccessMode != store.AccessTemporary {
+				return a.emitError("pair", &protocol.ErrorDetail{
+					Code:    protocol.ErrPermissionDenied,
+					Target:  ev.PeerID,
+					Message: "daemon completed pairing without temporary-access mode",
+					Next:    fmt.Sprintf("run 'lanx peers mode %s temporary' or 'lanx peers revoke %s' immediately.", ev.PeerID, ev.PeerID),
+				})
+			}
 			if a.jsonOut {
 				return a.emitSuccess("pair", ev.PeerID, "lan", ev)
 			}
-			_, _ = fmt.Fprintf(a.stdout, "Paired successfully with %s (%s, fp=%s, SAS=%s)\n",
-				ev.PeerName, ev.PeerID, ev.PeerFP, ev.SAS)
+			if ev.AccessMode == store.AccessTemporary {
+				_, _ = fmt.Fprintf(a.stdout, "Paired successfully with %s (%s, fp=%s, SAS=%s, mode=temporary, locked)\nTo grant temporary access, run: lanx peers allow %s --for 30m\n",
+					ev.PeerName, ev.PeerID, ev.PeerFP, ev.SAS, ev.PeerID)
+			} else {
+				_, _ = fmt.Fprintf(a.stdout, "Paired successfully with %s (%s, fp=%s, SAS=%s)\n",
+					ev.PeerName, ev.PeerID, ev.PeerFP, ev.SAS)
+			}
 			return nil
 		case "rejected":
 			return a.emitError("pair", &protocol.ErrorDetail{

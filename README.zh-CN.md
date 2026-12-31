@@ -72,6 +72,8 @@ lanx service status
 
 ```sh
 lanx pair invite
+# 或以「临时访问模式」配对（默认锁定，需每次显式限时放行）：
+lanx pair invite --temporary
 ```
 
 在控制端粘贴邀请码（推荐 `--stdin` 避免令牌留在 shell 历史中）：
@@ -81,6 +83,27 @@ printf '%s\n' '<invite-token>' | lanx pair join --stdin --slug workstation
 ```
 
 核对两端屏幕显示的 8 位 SAS 校验码（`XXXX-XXXX`）一致后，在目标机器上输入 `y` 确认即可完成配对。
+
+### 临时访问授权（按设备可选）
+
+对于个人电脑、沙盒宿主机等不宜常驻放开操控的设备，可将特定控制端设为 `temporary` 模式（默认锁定，按需限时放行）：
+
+```sh
+# 将已有控制端切为临时访问模式（立即锁定并断开现有会话）
+lanx peers mode <peer> temporary
+
+# 在目标机显式开窗（默认 30m；窗口内再次执行可无感续期）
+lanx peers allow <peer> --for 30m
+
+# 查看设备访问模式与剩余放行时间
+lanx peers list
+lanx daemon status
+
+# 提前关窗（立即断开活跃会话并终止受管任务）
+lanx peers lock <peer>
+```
+
+临时放行窗口仅存 daemon 内存（重启自动归零锁定），并同时约束墙上时钟与单调时钟，电脑合盖休眠不会延长有效期。
 
 ### 3. 日常使用
 

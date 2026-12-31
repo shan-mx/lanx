@@ -18,15 +18,24 @@ const (
 
 // Status reports live daemon state returned by GET /status.
 type Status struct {
-	Running       bool     `json:"running"`
-	DeviceID      string   `json:"device_id,omitempty"`
-	Fingerprint   string   `json:"fingerprint,omitempty"`
-	Name          string   `json:"name,omitempty"`
-	PID           int      `json:"pid,omitempty"`
-	ListenAddrs   []string `json:"listen_addrs,omitempty"`
-	MDNSActive    bool     `json:"mdns_active"`
-	MDNSError     string   `json:"mdns_error,omitempty"`
-	PairingActive bool     `json:"pairing_active"`
+	Running       bool               `json:"running"`
+	DeviceID      string             `json:"device_id,omitempty"`
+	Fingerprint   string             `json:"fingerprint,omitempty"`
+	Name          string             `json:"name,omitempty"`
+	PID           int                `json:"pid,omitempty"`
+	ListenAddrs   []string           `json:"listen_addrs,omitempty"`
+	MDNSActive    bool               `json:"mdns_active"`
+	MDNSError     string             `json:"mdns_error,omitempty"`
+	PairingActive bool               `json:"pairing_active"`
+	TempGrants    []TempGrantSummary `json:"temp_grants,omitempty"`
+}
+
+// TempGrantSummary summarizes one active temporary access grant for daemon status display.
+type TempGrantSummary struct {
+	PeerID           string    `json:"peer_id"`
+	Name             string    `json:"name"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	RemainingSeconds int64     `json:"remaining_seconds"`
 }
 
 // InvitePayload encodes the out-of-band pairing token.
@@ -85,19 +94,21 @@ func DecodeInvite(token string) (InvitePayload, error) {
 type OpenPairRequest struct {
 	TTLSeconds  int  `json:"ttl_seconds"`
 	AutoApprove bool `json:"auto_approve"`
+	Temporary   bool `json:"temporary,omitempty"`
 }
 
-// PairEvent is emitted as NDJSON by POST /pair/open.
+// PairEvent is emitted as NDJSON by POST /pair/open and POST /pair/open-temporary.
 type PairEvent struct {
-	Event       string `json:"event"` // invite | confirm_needed | paired | rejected | expired | error
-	PairID      string `json:"pair_id,omitempty"`
-	InviteToken string `json:"invite_token,omitempty"`
-	TTL         string `json:"ttl,omitempty"`
-	PeerID      string `json:"peer_id,omitempty"`
-	PeerName    string `json:"peer_name,omitempty"`
-	PeerFP      string `json:"peer_fp,omitempty"`
-	SAS         string `json:"sas,omitempty"`
-	Message     string `json:"message,omitempty"`
+	Event       string           `json:"event"` // invite | confirm_needed | paired | rejected | expired | error
+	PairID      string           `json:"pair_id,omitempty"`
+	InviteToken string           `json:"invite_token,omitempty"`
+	TTL         string           `json:"ttl,omitempty"`
+	AccessMode  store.AccessMode `json:"access_mode,omitempty"`
+	PeerID      string           `json:"peer_id,omitempty"`
+	PeerName    string           `json:"peer_name,omitempty"`
+	PeerFP      string           `json:"peer_fp,omitempty"`
+	SAS         string           `json:"sas,omitempty"`
+	Message     string           `json:"message,omitempty"`
 }
 
 // PairDecideRequest approves or rejects an active incoming pairing confirmation.
@@ -108,6 +119,23 @@ type PairDecideRequest struct {
 
 // RevokePeerRequest revokes a paired controller by peer_id or name.
 type RevokePeerRequest struct {
+	Peer string `json:"peer"`
+}
+
+// SetPeerModeRequest updates a paired controller's persistent access mode.
+type SetPeerModeRequest struct {
+	Peer string           `json:"peer"`
+	Mode store.AccessMode `json:"mode"`
+}
+
+// AllowPeerRequest grants a temporary access window to a temporary-mode peer.
+type AllowPeerRequest struct {
+	Peer       string `json:"peer"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
+// LockPeerRequest immediately closes a peer's temporary access window.
+type LockPeerRequest struct {
 	Peer string `json:"peer"`
 }
 

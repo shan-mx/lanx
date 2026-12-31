@@ -10,6 +10,9 @@ import (
 
 const stateLockFile = ".daemon.lock"
 
+// ErrDaemonRunning is returned by AcquireStateLock when another lanx daemon holds the lock.
+var ErrDaemonRunning = errors.New("lanx daemon is already running for this state directory")
+
 // StateLock holds an exclusive advisory flock preventing concurrent daemons or
 // conflicting offline mutations on the same state directory.
 type StateLock struct {
@@ -28,7 +31,7 @@ func AcquireStateLock(home string) (*StateLock, error) {
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errors.New("lanx daemon is already running for this state directory")
+			return nil, ErrDaemonRunning
 		}
 		return nil, fmt.Errorf("acquire daemon lock: %w", err)
 	}

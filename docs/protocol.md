@@ -40,6 +40,14 @@ Inside an authenticated `Noise_IK` stream, the client writes one newline-delimit
 5-byte TLV format: `[1B tag][4B big-endian length <= 1 MiB][payload]`.
 For `forward.dial`, only an explicit `0x11` (`TagForwardEOF`) frame represents a clean TCP half-close; an unexpected underlying stream EOF aborts the relay with an error.
 
+### Temporary Access Lock Semantics
+
+When a paired peer is in `temporary` access mode and has no active grant:
+
+- `Noise_IK` still authenticates the peer's pinned X25519 key (allowing LAN IP-drift recovery to keep cached addresses fresh while unauthenticated keys are still dropped silently during handshake).
+- Any RPC (including `host.status`) is rejected at the router with `PERMISSION_DENIED`, `execution_state: "not_started"`, the echoed `request_id`, and a `next` hint containing the target-host `lanx peers allow <peer_id> --for 30m` command.
+- For `forward` (`add` / `run`), local loopback listeners remain registered while a target is locked: active forwarded streams close when a grant expires or locks, new connections fail with `PERMISSION_DENIED`, and traffic resumes automatically once a new grant is opened.
+
 ## 3. Automation & `--json` Contract
 
 All non-interactive commands (except `shell`, which rejects `--json`) support `--json`, emitting a single-line JSON `Envelope` on `stdout`:
