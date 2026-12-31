@@ -5,7 +5,9 @@ description: Run commands, inspect jobs, transfer files, and forward ports acros
 
 # lanx
 
-Use `lanx --json devices` and `lanx --json status <device>` to check paired macOS/Linux hosts. Address hosts by slug: `lanx` authenticates with Noise_IK and automatically recovers moved LAN IPs. Omit `--addr` unless you explicitly need to force a specific `host:port` for diagnostics. Pairing (`lanx pair`) and revoking peers (`lanx peers revoke`) are reserved for the human owner.
+Use `lanx --json devices` and `lanx --json status <device>` to check paired macOS/Linux hosts. Address hosts by slug: `lanx` authenticates with Noise_IK and automatically recovers moved LAN IPs. Omit `--addr` unless you explicitly need to force a specific `host:port` for diagnostics. Pairing (`lanx pair`) and peer authorization controls (`lanx peers mode`, `lanx peers allow`, `lanx peers lock`, `lanx peers revoke`) are reserved for the human owner.
+
+On `PERMISSION_DENIED` mentioning that temporary access is locked, do not retry—relay the command in `error.next` to the human owner to run on the target host.
 
 ## Choose the execution lifetime
 

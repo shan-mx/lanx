@@ -8,6 +8,17 @@
 - `lanx` intentionally does not implement a multi-tenant permission sandbox; if a controller should not have OS-user access to a machine, do not pair it.
 - To withdraw trust immediately, run `lanx peers revoke <peer>` on the target machine. Revocation removes the peer's X25519 key, rejects future handshakes, closes active sessions, and terminates running jobs and PTYs owned by that peer.
 
+## Temporary Access (Per-Peer On-Demand Grants)
+
+For sensitive machines (such as a personal laptop or sandbox host) that should not remain continuously controllable by a paired peer, configure that peer in `temporary` access mode:
+
+- Pair directly in temporary mode with `lanx pair invite --temporary` (starts locked), or switch an existing `always` peer with `lanx peers mode <peer> temporary` (immediately locks and terminates active sessions; setting `temporary` on an already-temporary peer is a no-op and preserves any open grant).
+- Grant a time-bounded window on the target host with `lanx peers allow <peer> --for 30m` (repeating `allow` before expiry resets the deadline to `now + duration` without dropping active sessions), or close early with `lanx peers lock <peer>`.
+- Normal re-pairing (`lanx pair invite`) preserves an existing peer's `temporary` restriction; only explicit `lanx peers mode <peer> always` promotes a peer back to permanent access.
+- **In-memory grants & sleep handling**: Temporary grants live only in daemon memory and reset to `locked` across daemon restarts. Expiry tracks both wall-clock and monotonic deadlines so host sleep/suspend cannot extend an authorization window beyond real elapsed time: after wake, new RPCs are rejected immediately and any active streaming sessions/jobs are reaped within seconds by the wall-clock sweeper.
+- **Teardown contract**: Expiration or `lanx peers lock` immediately rejects new RPCs, closes active connections (including active `forward` streams), and initiates termination of managed jobs and PTYs (`SIGTERM` → 2s grace → `SIGKILL`).
+- **Scope boundary**: Temporary access bounds **when** a peer may connect via `lanx`; during an open grant, the peer still executes with the daemon's full OS user permissions. Closing a window does not undo system changes already made during the grant, nor can it guarantee cleanup of detached processes that escape process groups. Do not downgrade a daemon to a version that lacks `access_mode` support after configuring `temporary` peers.
+
 ## Why Encryption Matters on a LAN
 
 1. **Safe IP-drift recovery**: Active `/24` rediscovery probes unknown hosts on the LAN. With `Noise_IK`, each probe encrypts to the target's pinned X25519 public key — wrong hosts fail handshake silently without ever receiving a password or token, and cannot spoof a paired device.

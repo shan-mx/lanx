@@ -15,8 +15,11 @@ const maxControlBodyBytes = 64 * 1024
 // Backend defines the narrow daemon operations exposed over the local control socket.
 type Backend interface {
 	Status() Status
-	ListPeers() []store.Peer
+	ListPeers() []store.PeerView
 	RevokePeer(peer string) (store.Peer, error)
+	SetPeerMode(ctx context.Context, peer string, mode store.AccessMode) (store.PeerView, error)
+	AllowPeer(ctx context.Context, peer string, durationMS int64) (store.PeerView, error)
+	LockPeer(peer string) (store.PeerView, error)
 	ListForwards() []ForwardStatus
 	AddForward(rule store.ForwardRule) (ForwardStatus, error)
 	RemoveForward(target string) (store.ForwardRule, error)
@@ -48,6 +51,48 @@ func NewHandler(b Backend) http.Handler {
 			return
 		}
 		writeJSON(w, removed)
+	})
+
+	mux.HandleFunc("POST /peers/mode", func(w http.ResponseWriter, r *http.Request) {
+		var req SetPeerModeRequest
+		if err := decodeBoundedJSON(r, &req); err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, &protocol.ErrorDetail{Code: protocol.ErrInvalidArgs, Message: err.Error()})
+			return
+		}
+		updated, err := b.SetPeerMode(r.Context(), req.Peer, req.Mode)
+		if err != nil {
+			writeErrorJSON(w, statusForErr(err, http.StatusInternalServerError), err)
+			return
+		}
+		writeJSON(w, updated)
+	})
+
+	mux.HandleFunc("POST /peers/allow", func(w http.ResponseWriter, r *http.Request) {
+		var req AllowPeerRequest
+		if err := decodeBoundedJSON(r, &req); err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, &protocol.ErrorDetail{Code: protocol.ErrInvalidArgs, Message: err.Error()})
+			return
+		}
+		granted, err := b.AllowPeer(r.Context(), req.Peer, req.DurationMS)
+		if err != nil {
+			writeErrorJSON(w, statusForErr(err, http.StatusInternalServerError), err)
+			return
+		}
+		writeJSON(w, granted)
+	})
+
+	mux.HandleFunc("POST /peers/lock", func(w http.ResponseWriter, r *http.Request) {
+		var req LockPeerRequest
+		if err := decodeBoundedJSON(r, &req); err != nil {
+			writeErrorJSON(w, http.StatusBadRequest, &protocol.ErrorDetail{Code: protocol.ErrInvalidArgs, Message: err.Error()})
+			return
+		}
+		locked, err := b.LockPeer(req.Peer)
+		if err != nil {
+			writeErrorJSON(w, statusForErr(err, http.StatusInternalServerError), err)
+			return
+		}
+		writeJSON(w, locked)
 	})
 
 	mux.HandleFunc("GET /forwards", func(w http.ResponseWriter, _ *http.Request) {
@@ -82,30 +127,39 @@ func NewHandler(b Backend) http.Handler {
 		writeJSON(w, removed)
 	})
 
-	mux.HandleFunc("POST /pair/open", func(w http.ResponseWriter, r *http.Request) {
-		var req OpenPairRequest
-		if err := decodeBoundedJSON(r, &req); err != nil {
-			writeErrorJSON(w, http.StatusBadRequest, &protocol.ErrorDetail{Code: protocol.ErrInvalidArgs, Message: err.Error()})
-			return
-		}
-		flusher, _ := w.(http.Flusher)
-		started := false
-		emit := func(ev PairEvent) {
-			if !started {
-				w.Header().Set("Content-Type", "application/x-ndjson")
-				w.WriteHeader(http.StatusOK)
-				started = true
+	handlePairOpen := func(forceTemporary bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var req OpenPairRequest
+			if err := decodeBoundedJSON(r, &req); err != nil {
+				writeErrorJSON(w, http.StatusBadRequest, &protocol.ErrorDetail{Code: protocol.ErrInvalidArgs, Message: err.Error()})
+				return
 			}
-			raw, _ := json.Marshal(ev)
-			_, _ = w.Write(append(raw, '\n'))
-			if flusher != nil {
-				flusher.Flush()
+			if forceTemporary {
+				req.Temporary = true
+			}
+			flusher, _ := w.(http.Flusher)
+			started := false
+			emit := func(ev PairEvent) {
+				if !started {
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					w.WriteHeader(http.StatusOK)
+					started = true
+				}
+				raw, _ := json.Marshal(ev)
+				_, _ = w.Write(append(raw, '\n'))
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if err := b.ServePairOpen(r.Context(), req, emit); err != nil && !started {
+				writeErrorJSON(w, statusForErr(err, http.StatusInternalServerError), err)
 			}
 		}
-		if err := b.ServePairOpen(r.Context(), req, emit); err != nil && !started {
-			writeErrorJSON(w, statusForErr(err, http.StatusInternalServerError), err)
-		}
-	})
+	}
+
+	mux.HandleFunc("POST /pair/open", handlePairOpen(false))
+	// Dedicated route guarantees older daemons reject --temporary with 404 instead of silently ignoring the JSON field.
+	mux.HandleFunc("POST /pair/open-temporary", handlePairOpen(true))
 
 	mux.HandleFunc("POST /pair/decide", func(w http.ResponseWriter, r *http.Request) {
 		var req PairDecideRequest
@@ -155,6 +209,8 @@ func statusForErr(err error, fallback int) int {
 			return http.StatusConflict
 		case protocol.ErrPermissionDenied:
 			return http.StatusForbidden
+		case protocol.ErrCancelled:
+			return http.StatusRequestTimeout
 		}
 	}
 	return fallback

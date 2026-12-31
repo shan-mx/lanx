@@ -69,11 +69,20 @@ func runCLI(stdin io.Reader, args ...string) (int, string, string) {
 
 func pairTarget(t *testing.T, targetHome, ctrlHome, slug string) {
 	t.Helper()
+	pairTargetWithOpts(t, targetHome, ctrlHome, slug, false)
+}
+
+func pairTargetWithOpts(t *testing.T, targetHome, ctrlHome, slug string, temporary bool) {
+	t.Helper()
 	pr, pw := io.Pipe()
 	invDone := make(chan int, 1)
 	go func() {
 		var errBuf bytes.Buffer
-		code := cli.Execute([]string{"--home", targetHome, "--json", "pair", "invite", "--auto-approve"}, nil, pw, &errBuf)
+		args := []string{"--home", targetHome, "--json", "pair", "invite", "--auto-approve"}
+		if temporary {
+			args = append(args, "--temporary")
+		}
+		code := cli.Execute(args, nil, pw, &errBuf)
 		_ = pw.Close()
 		invDone <- code
 	}()
@@ -85,6 +94,9 @@ func pairTarget(t *testing.T, targetHome, ctrlHome, slug string) {
 	var ev control.PairEvent
 	if err := json.Unmarshal(sc.Bytes(), &ev); err != nil || ev.InviteToken == "" {
 		t.Fatalf("bad invite event %q: %v", sc.Text(), err)
+	}
+	if temporary && ev.AccessMode != "temporary" {
+		t.Fatalf("expected temporary invite access_mode, got %q", ev.AccessMode)
 	}
 	// Drain remaining invite output in background so target finishes cleanly.
 	go func() { _, _ = io.Copy(io.Discard, pr) }()
@@ -561,5 +573,230 @@ func TestMisspelledSubcommandsAndEscapedOversizedPayloads(t *testing.T) {
 	code, out, _ = runCLI(strings.NewReader(bigQuotes), "--home", ctrlHome, "--json", "run", "-f", "-", "worker")
 	if code != 2 || !strings.Contains(out, "INVALID_ARGS") {
 		t.Fatalf("expected INVALID_ARGS for oversized escaped script, got code=%d out=%s", code, out)
+	}
+}
+
+func TestTemporaryAccessEndToEnd(t *testing.T) {
+	targetHome, ctrlAHome, ctrlBHome := t.TempDir(), t.TempDir(), t.TempDir()
+	d, stop := startDaemon(t, targetHome, "personal-mac", "")
+	addr := d.LANAddrs()[0]
+
+	// Pair controller A with --temporary (locked by default) and controller B normally (always).
+	pairTargetWithOpts(t, targetHome, ctrlAHome, "personal-mac", true)
+	pairTarget(t, targetHome, ctrlBHome, "personal-mac")
+
+	// Extract peer IDs for A and B.
+	code, out, errOut := runCLI(nil, "--home", targetHome, "--json", "peers", "list")
+	if code != 0 {
+		t.Fatalf("peers list failed (%d): %s %s", code, out, errOut)
+	}
+	var peerEnv struct {
+		Data []struct {
+			PeerID      string `json:"peer_id"`
+			AccessMode  string `json:"access_mode"`
+			AccessState string `json:"access_state"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(out), &peerEnv); err != nil || len(peerEnv.Data) != 2 {
+		t.Fatalf("unexpected peers list: %s", out)
+	}
+	var peerA, peerB string
+	for _, p := range peerEnv.Data {
+		if p.AccessMode == "temporary" {
+			if p.AccessState != "locked" {
+				t.Fatalf("new temporary peer must start locked: %+v", p)
+			}
+			peerA = p.PeerID
+		} else if p.AccessMode == "always" {
+			peerB = p.PeerID
+		}
+	}
+	if peerA == "" || peerB == "" {
+		t.Fatalf("failed to identify temporary/always peers: %+v", peerEnv.Data)
+	}
+
+	// Controller A is locked immediately: status & run return PERMISSION_DENIED with allow hint and request_id.
+	code, out, _ = runCLI(nil, "--home", ctrlAHome, "--json", "status", "personal-mac")
+	if code != 1 || !strings.Contains(out, `"code":"PERMISSION_DENIED"`) || !strings.Contains(out, "lanx peers allow "+peerA+" --for 30m") {
+		t.Fatalf("expected locked PERMISSION_DENIED on status, got code=%d out=%s", code, out)
+	}
+	code, out, _ = runCLI(nil, "--home", ctrlAHome, "--json", "run", "-n", "--request-id", "locked-req-1", "personal-mac", "echo", "nope")
+	if code != 1 || !strings.Contains(out, `"code":"PERMISSION_DENIED"`) || !strings.Contains(out, `"request_id":"locked-req-1"`) || !strings.Contains(out, `"execution_state":"not_started"`) {
+		t.Fatalf("expected locked PERMISSION_DENIED with request_id on run, got code=%d out=%s", code, out)
+	}
+
+	// Controller B (always) is unaffected.
+	code, out, errOut = runCLI(nil, "--home", ctrlBHome, "--json", "run", "-n", "personal-mac", "echo", "b-ok")
+	if code != 0 || !strings.Contains(out, "b-ok") {
+		t.Fatalf("always peer B failed (%d): %s %s", code, out, errOut)
+	}
+
+	// R5: Normal re-pairing of peer A must preserve temporary mode (locked).
+	pairTarget(t, targetHome, ctrlAHome, "personal-mac")
+	code, out, _ = runCLI(nil, "--home", ctrlAHome, "--json", "status", "personal-mac")
+	if code != 1 || !strings.Contains(out, `"code":"PERMISSION_DENIED"`) {
+		t.Fatalf("normal re-pair must not escalate temporary peer to always: code=%d out=%s", code, out)
+	}
+
+	// Invalid inputs: allow/lock on always peer, subsecond --for.
+	if code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "allow", peerB, "--for", "5m"); code != 2 || !strings.Contains(out, "INVALID_ARGS") {
+		t.Fatalf("expected INVALID_ARGS allowing always peer: code=%d out=%s", code, out)
+	}
+	if code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "lock", peerB); code != 2 || !strings.Contains(out, "INVALID_ARGS") {
+		t.Fatalf("expected INVALID_ARGS locking always peer: code=%d out=%s", code, out)
+	}
+	if code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "allow", peerA, "--for", "500ms"); code != 2 || !strings.Contains(out, "INVALID_ARGS") {
+		t.Fatalf("expected INVALID_ARGS for subsecond --for: code=%d out=%s", code, out)
+	}
+
+	// Grant temporary access to peer A and verify status, peers list, daemon status, and run.
+	code, out, errOut = runCLI(nil, "--home", targetHome, "--json", "peers", "allow", peerA, "--for", "30m")
+	if code != 0 || !strings.Contains(out, `"access_state":"granted"`) {
+		t.Fatalf("peers allow failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, _ = runCLI(nil, "--home", targetHome, "peers", "list")
+	if code != 0 || !strings.Contains(out, "access=temporary(granted,") {
+		t.Fatalf("plain peers list missing granted state (%d): %s", code, out)
+	}
+	code, out, _ = runCLI(nil, "--home", targetHome, "daemon", "status")
+	if code != 0 || !strings.Contains(out, "Temp access:") {
+		t.Fatalf("daemon status missing Temp access line (%d): %s", code, out)
+	}
+
+	// Start a detached job under peer A; verify idempotent mode temporary & in-window renewal preserve it.
+	code, out, errOut = runCLI(nil, "--home", ctrlAHome, "--json", "run", "-d", "-s", "personal-mac", "sleep 30")
+	if code != 0 {
+		t.Fatalf("detached run failed (%d): %s %s", code, out, errOut)
+	}
+	var jobResp struct {
+		Data struct {
+			JobID string `json:"job_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(out), &jobResp)
+	if jobResp.Data.JobID == "" {
+		t.Fatalf("missing job_id: %s", out)
+	}
+
+	// Idempotent mode temporary must NOT close the active grant or kill the job.
+	code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "mode", peerA, "temporary")
+	if code != 0 || !strings.Contains(out, `"access_state":"granted"`) {
+		t.Fatalf("idempotent mode temporary unexpectedly changed grant (%d): %s", code, out)
+	}
+	// Renewal inside window keeps job alive.
+	code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "allow", peerA, "--for", "20m")
+	if code != 0 || !strings.Contains(out, `"access_state":"granted"`) {
+		t.Fatalf("renewal allow failed (%d): %s", code, out)
+	}
+	code, out, _ = runCLI(nil, "--home", ctrlAHome, "--json", "jobs", "status", "personal-mac", jobResp.Data.JobID)
+	if code != 0 || !strings.Contains(out, `"status":"running"`) {
+		t.Fatalf("job should still be running after renewal (%d): %s", code, out)
+	}
+
+	// Manual lock immediately blocks peer A and kills its running detached job (peer B unaffected).
+	code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "lock", peerA)
+	if code != 0 || !strings.Contains(out, `"access_state":"locked"`) {
+		t.Fatalf("peers lock failed (%d): %s", code, out)
+	}
+	// Idempotent second lock succeeds cleanly.
+	if code, _, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "lock", peerA); code != 0 {
+		t.Fatalf("idempotent second lock failed (%d)", code)
+	}
+	code, out, _ = runCLI(nil, "--home", ctrlAHome, "--json", "status", "personal-mac")
+	if code != 1 || !strings.Contains(out, `"code":"PERMISSION_DENIED"`) {
+		t.Fatalf("expected PERMISSION_DENIED after lock: code=%d out=%s", code, out)
+	}
+	code, out, _ = runCLI(nil, "--home", ctrlBHome, "--json", "run", "-n", "personal-mac", "echo", "b-still-ok")
+	if code != 0 || !strings.Contains(out, "b-still-ok") {
+		t.Fatalf("peer B impacted by locking peer A (%d): %s", code, out)
+	}
+
+	// Re-open briefly to confirm the detached job from the locked window was terminated.
+	if code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "allow", peerA, "--for", "1s"); code != 0 {
+		t.Fatalf("short allow failed (%d): %s", code, out)
+	}
+	code, out, _ = runCLI(nil, "--home", ctrlAHome, "--json", "jobs", "status", "personal-mac", jobResp.Data.JobID)
+	if code != 0 || !strings.Contains(out, `"status":"killed"`) {
+		t.Fatalf("expected locked-window job to be killed (%d): %s", code, out)
+	}
+
+	// Start another detached job under the 1s grant and verify automatic expiry tears it down
+	// BEFORE any subsequent Allow call runs (avoiding false-positive pass via Allow's cleanup path).
+	code, out, errOut = runCLI(nil, "--home", ctrlAHome, "--json", "run", "-d", "-s", "personal-mac", "sleep 30")
+	if code != 0 {
+		t.Fatalf("second detached run failed (%d): %s %s", code, out, errOut)
+	}
+	var job2 struct {
+		Data struct {
+			JobID string `json:"job_id"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal([]byte(out), &job2)
+	time.Sleep(1500 * time.Millisecond)
+
+	code, out, _ = runCLI(nil, "--home", ctrlAHome, "--json", "status", "personal-mac")
+	if code != 1 || !strings.Contains(out, `"code":"PERMISSION_DENIED"`) {
+		t.Fatalf("expected PERMISSION_DENIED after 1s grant expiry: code=%d out=%s", code, out)
+	}
+
+	// Independently inspect persisted job metadata on target disk before re-allowing peerA.
+	jobFile := filepath.Join(targetHome, "jobs", job2.Data.JobID+".json")
+	rawJob, err := os.ReadFile(jobFile)
+	if err != nil {
+		t.Fatalf("read expired job metadata %s: %v", jobFile, err)
+	}
+	if !strings.Contains(string(rawJob), `"status": "killed"`) && !strings.Contains(string(rawJob), `"status":"killed"`) {
+		t.Fatalf("expected timer expiry to kill detached job before re-allow, got %s", string(rawJob))
+	}
+
+	// Re-open peerA before testing daemon restart reset.
+	if code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "allow", peerA, "--for", "10m"); code != 0 {
+		t.Fatalf("re-allow failed (%d): %s", code, out)
+	}
+
+	// Restart daemon: peer A's temporary grant must reset to locked while mode stays temporary.
+	stop()
+	_, stop = startDaemon(t, targetHome, "personal-mac", addr)
+
+	code, out, _ = runCLI(nil, "--home", ctrlAHome, "--json", "status", "personal-mac")
+	if code != 1 || !strings.Contains(out, `"code":"PERMISSION_DENIED"`) {
+		t.Fatalf("temporary grant survived daemon restart: code=%d out=%s", code, out)
+	}
+
+	// R6 + P1-3: If control socket is unreachable while daemon still holds state lock,
+	// peers list, daemon status, peers allow, and peers lock must all consistently report CONNECTION_LOST.
+	if code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "allow", peerA, "--for", "10m"); code != 0 {
+		t.Fatalf("allow before R6 check failed (%d): %s", code, out)
+	}
+	sockPath := control.SocketPath(targetHome)
+	if err := os.Remove(sockPath); err != nil {
+		t.Fatalf("remove control socket: %v", err)
+	}
+	for _, args := range [][]string{
+		{"--home", targetHome, "--json", "peers", "list"},
+		{"--home", targetHome, "--json", "daemon", "status"},
+		{"--home", targetHome, "--json", "peers", "lock", peerA},
+		{"--home", targetHome, "--json", "peers", "allow", peerA, "--for", "5m"},
+	} {
+		code, out, _ = runCLI(nil, args...)
+		if code == 0 || !strings.Contains(out, `"code":"CONNECTION_LOST"`) {
+			t.Fatalf("expected CONNECTION_LOST for %v when daemon running but socket missing, got code=%d out=%s", args, code, out)
+		}
+	}
+
+	// Offline mode switch: stop daemon, switch peer A to always offline, restart, and verify A works without allow.
+	stop()
+	if code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "allow", peerA, "--for", "5m"); code != 1 || !strings.Contains(out, `"code":"OFFLINE"`) {
+		t.Fatalf("expected OFFLINE when daemon stopped: code=%d out=%s", code, out)
+	}
+	if code, out, _ = runCLI(nil, "--home", targetHome, "--json", "peers", "mode", peerA, "always"); code != 0 || !strings.Contains(out, `"access_mode":"always"`) {
+		t.Fatalf("offline peers mode always failed (%d): %s", code, out)
+	}
+	_, stop = startDaemon(t, targetHome, "personal-mac", addr)
+	defer stop()
+
+	code, out, errOut = runCLI(nil, "--home", ctrlAHome, "--json", "run", "-n", "personal-mac", "echo", "a-now-always")
+	if code != 0 || !strings.Contains(out, "a-now-always") {
+		t.Fatalf("peer A after offline mode always failed (%d): %s %s", code, out, errOut)
 	}
 }

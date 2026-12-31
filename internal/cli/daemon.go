@@ -83,6 +83,11 @@ func newDaemonCmd(a *app) *cobra.Command {
 			}
 			st, err := control.NewClient(home, 0).Status()
 			if err != nil {
+				lock, perr := probeDaemonOffline(home, err)
+				if perr != nil {
+					return a.emitError("daemon", perr)
+				}
+				lock.Close()
 				if a.jsonOut {
 					return a.emitSuccess("daemon", "", "", control.Status{Running: false})
 				}
@@ -102,6 +107,13 @@ func newDaemonCmd(a *app) *cobra.Command {
 				_, _ = fmt.Fprintf(a.stdout, "mDNS:          inactive (%s)\n", st.MDNSError)
 			} else if st.MDNSActive {
 				_, _ = fmt.Fprintln(a.stdout, "mDNS:          active")
+			}
+			if len(st.TempGrants) > 0 {
+				parts := make([]string, 0, len(st.TempGrants))
+				for _, g := range st.TempGrants {
+					parts = append(parts, fmt.Sprintf("%s (%s left)", g.Name, formatRemainingSeconds(g.RemainingSeconds)))
+				}
+				_, _ = fmt.Fprintf(a.stdout, "Temp access:   %s\n", strings.Join(parts, ", "))
 			}
 			return nil
 		},
